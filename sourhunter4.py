@@ -1,15 +1,20 @@
 """
-sourhunter3.py - Amazon scraper via Playwright + BrightData Scraping Browser.
+nauruhunter1.py - Amazon bot via Playwright + Browser Forest (managed Bright Data proxy).
 
-Connects over websocket (port 9222) which is BrightData's primary,
-most stable integration. No more HTTP timeout deaths.
+Hybrid setup:
+  - Browser Forest = kernel-patched Chromium runtime (CDP)
+  - Managed proxy = Bright Data residential behind the scenes (useProxy: true)
 """
 
-import os, re, json, time, random, logging, asyncio
+import os, time, random, logging, asyncio
 from datetime import datetime
 from playwright.async_api import async_playwright
+import httpx
 
 log = logging.getLogger("tracker")
+
+BF_API_KEY = os.getenv("BF_API_KEY", "")
+BF_BASE = "https://browserforest.com/api/v1"
 
 
 def pause(lo=0.5, hi=2.5):
@@ -17,24 +22,42 @@ def pause(lo=0.5, hi=2.5):
 
 
 async def create_browser():
-    """Connect to BrightData Scraping Browser via websocket."""
+    """
+    Create a Browser Forest session and connect Playwright over CDP.
+    Returns: (playwright, browser, page, session_id)
+    """
     t = time.time()
-    log.info("  [DRIVER] Connecting via websocket...")
+    log.info("  [DRIVER] Creating Browser Forest session...")
 
-    user = os.getenv("SBR_USERNAME", "")
-    pw = os.getenv("SBR_PASSWORD", "")
-    if not user or not pw:
-        raise ValueError("SBR_USERNAME and SBR_PASSWORD not set")
+    if not BF_API_KEY:
+        raise ValueError("BF_API_KEY not set")
 
-    url = f"wss://{user}:{pw}@brd.superproxy.io:9222"
+    payload = {
+        "useProxy": True,
+        "proxyGeolocation": {"country": "US"},
+        "idleTimeoutSeconds": 120,
+    }
+
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.post(
+            f"{BF_BASE}/sessions",
+            headers={"X-API-Key": BF_API_KEY},
+            json=payload,
+        )
+        resp.raise_for_status()
+        session = resp.json()
+
+    session_id = session["id"]
+    cdp_url = session["cdpUrl"] + "?key=" + BF_API_KEY
+    log.info(f"  [DRIVER] Session {session_id} ready ({round(time.time() - t, 1)}s)")
 
     playwright = await async_playwright().start()
-    browser = await playwright.chromium.connect_over_cdp(url)
+    browser = await playwright.chromium.connect_over_cdp(cdp_url)
+
     context = browser.contexts[0] if browser.contexts else await browser.new_context()
     page = context.pages[0] if context.pages else await context.new_page()
 
-    # NO image blocking - Amazon requires images loaded for click attribution.
-    # Track bandwidth without blocking anything.
+    # Track bandwidth without blocking resources
     page._bytes_received = 0
     page._requests_count = 0
 
@@ -53,13 +76,27 @@ async def create_browser():
 
     page.on("response", on_response)
 
-    # Set longer timeouts
-    page.set_default_timeout(60000)  # 60s
-    page.set_default_navigation_timeout(90000)  # 90s
+    page.set_default_timeout(60000)
+    page.set_default_navigation_timeout(90000)
 
     elapsed_t = round(time.time() - t, 1)
     log.info(f"  [DRIVER] Connected ({elapsed_t}s)")
-    return playwright, browser, page
+    return playwright, browser, page, session_id
+
+
+async def stop_session(session_id):
+    """Explicitly stop the Browser Forest session."""
+    if not session_id:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            await client.delete(
+                f"{BF_BASE}/sessions/{session_id}",
+                headers={"X-API-Key": BF_API_KEY},
+            )
+        log.info(f"  [DRIVER] Session {session_id} stopped")
+    except Exception as e:
+        log.warning(f"  [DRIVER] Session cleanup failed: {str(e)[:80]}")
 
 
 async def handle_interstitial(page):
@@ -94,7 +131,7 @@ async def popups(page):
 
 
 async def simple_search(page, query):
-    """Original March flow: direct URL search, no humanization."""
+    """Direct URL search, no humanization."""
     t = time.time()
     log.info(f"  [SEARCH-SIMPLE] \"{query}\"")
 
@@ -165,7 +202,7 @@ async def _parse_results(page, t):
             title = await card.locator("h2 span").first.inner_text()
         except:
             title = "?"
-        results.append({"i": len(results)+1, "asin": asin, "title": title, "el": card})
+        results.append({"i": len(results) + 1, "asin": asin, "title": title, "el": card})
 
     elapsed_t = round(time.time() - t, 1)
     log.info(f"  [SEARCH] {len(results)} results ({elapsed_t}s)")
@@ -179,7 +216,6 @@ async def search(page, query):
     t = time.time()
     log.info(f"  [SEARCH] \"{query}\"")
 
-    # Go to Amazon homepage first
     try:
         await page.goto("https://www.amazon.com/", wait_until="domcontentloaded", timeout=90000)
     except Exception as e:
@@ -203,10 +239,8 @@ async def search(page, query):
         search_box = page.locator("#twotabsearchtextbox").first
         await search_box.wait_for(state="visible", timeout=15000)
 
-        # Move mouse to search box with realistic motion
         box = await search_box.bounding_box()
         if box:
-            # Click at slightly random position within box
             target_x = box["x"] + box["width"] * random.uniform(0.2, 0.8)
             target_y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
             await page.mouse.move(target_x, target_y, steps=random.randint(15, 30))
@@ -215,17 +249,14 @@ async def search(page, query):
         await search_box.click()
         await page.wait_for_timeout(int(pause(0.5, 1.2)))
 
-        # Type with human-like delays per character
         for char in query:
             await search_box.type(char, delay=random.randint(60, 180))
-            # Occasional micro-pauses between words
             if char == " " and random.random() < 0.3:
                 await page.wait_for_timeout(random.randint(150, 400))
 
-        # Brief pause before pressing enter (like reading the suggestion)
         await page.wait_for_timeout(int(pause(0.4, 1.2)))
         await page.keyboard.press("Enter")
-        log.info(f"  [SEARCH] Typed and submitted")
+        log.info("  [SEARCH] Typed and submitted")
     except Exception as e:
         log.warning(f"  [SEARCH] Typing failed, falling back to URL: {str(e)[:60]}")
         url = f"https://www.amazon.com/s?k={query.replace(' ', '+')}"
@@ -254,7 +285,6 @@ async def is_sponsored(page, asin):
             innerHTMLsnippet: el.innerHTML.substring(0, 500)
         };
 
-        // Collect all aria-hidden spans to see what's there
         const spans = el.querySelectorAll('span[aria-hidden="true"].a-color-base');
         for(const s of spans){
             debug.allSpanTexts.push(s.textContent.trim().substring(0, 30));
@@ -270,7 +300,6 @@ async def is_sponsored(page, asin):
         if(debug.hasSponsoredClass)
             return {ok:true, why:'puis-sponsored-label-text', debug:debug};
 
-        // Check if "Sponsored" appears ANYWHERE in the card text
         const allText = el.innerText || '';
         debug.hasSponsoredAnywhere = allText.includes('Sponsored');
 
@@ -292,7 +321,7 @@ async def is_sponsored(page, asin):
 
 
 async def simple_click_product(page, card, asin):
-    """Original March click flow: just el.click(), no mouse movement."""
+    """Minimal click flow: just el.click()."""
     for name, sel in [
         ("title", "h2 a"), ("image", ".s-product-image-container a"),
         ("asin-link", f"a[href*='/dp/{asin}']"), ("any-dp", "a[href*='/dp/']"),
@@ -319,18 +348,13 @@ async def click_product(page, card, asin):
             if await el.is_visible(timeout=2000):
                 log.info(f"  [CLICK] {name}")
 
-                # Get element bounding box for realistic click positioning
                 box = await el.bounding_box()
                 if box:
-                    # Random position within element (not always center)
                     target_x = box["x"] + box["width"] * random.uniform(0.25, 0.75)
                     target_y = box["y"] + box["height"] * random.uniform(0.25, 0.75)
 
-                    # Move mouse with multiple steps (curved path)
                     await page.mouse.move(target_x, target_y, steps=random.randint(20, 40))
-                    # Hover briefly like a human reading
                     await page.wait_for_timeout(random.randint(300, 1200))
-                    # Click at the position
                     await page.mouse.click(target_x, target_y)
                 else:
                     await el.click()
