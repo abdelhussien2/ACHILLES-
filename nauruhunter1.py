@@ -35,53 +35,73 @@ async def create_browser():
     payload = {
         "useProxy": True,
         "proxyGeolocation": {"country": "US"},
-        "idleTimeoutSeconds": 120,
+        "idleTimeout": 120,
     }
 
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            f"{BF_BASE}/sessions",
-            headers={"X-API-Key": BF_API_KEY},
-            json=payload,
+    session_id = None
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{BF_BASE}/sessions",
+                headers={"X-API-Key": BF_API_KEY},
+                json=payload,
+            )
+            if resp.status_code >= 400:
+                log.error(
+                    f"  [DRIVER] Session create failed: "
+                    f"{resp.status_code} {resp.text[:500]}"
+                )
+            resp.raise_for_status()
+            session = resp.json()
+
+        session_id = session["id"]
+        cdp_url = session["cdpUrl"] + "?key=" + BF_API_KEY
+        log.info(
+            f"  [DRIVER] Session {session_id} ready ({round(time.time() - t, 1)}s)"
         )
-        resp.raise_for_status()
-        session = resp.json()
 
-    session_id = session["id"]
-    cdp_url = session["cdpUrl"] + "?key=" + BF_API_KEY
-    log.info(f"  [DRIVER] Session {session_id} ready ({round(time.time() - t, 1)}s)")
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.connect_over_cdp(cdp_url)
 
-    playwright = await async_playwright().start()
-    browser = await playwright.chromium.connect_over_cdp(cdp_url)
+        context = (
+            browser.contexts[0]
+            if browser.contexts
+            else await browser.new_context()
+        )
+        page = (
+            context.pages[0]
+            if context.pages
+            else await context.new_page()
+        )
 
-    context = browser.contexts[0] if browser.contexts else await browser.new_context()
-    page = context.pages[0] if context.pages else await context.new_page()
+        page._bytes_received = 0
+        page._requests_count = 0
 
-    # Track bandwidth without blocking resources
-    page._bytes_received = 0
-    page._requests_count = 0
+        async def track(route):
+            page._requests_count += 1
+            await route.continue_()
 
-    async def track(route):
-        page._requests_count += 1
-        await route.continue_()
+        await page.route("**/*", track)
 
-    await page.route("**/*", track)
+        async def on_response(response):
+            try:
+                body = await response.body()
+                page._bytes_received += len(body)
+            except Exception:
+                pass
 
-    async def on_response(response):
-        try:
-            body = await response.body()
-            page._bytes_received += len(body)
-        except:
-            pass
+        page.on("response", on_response)
+        page.set_default_timeout(60000)
+        page.set_default_navigation_timeout(90000)
 
-    page.on("response", on_response)
+        elapsed_t = round(time.time() - t, 1)
+        log.info(f"  [DRIVER] Connected ({elapsed_t}s)")
+        return playwright, browser, page, session_id
 
-    page.set_default_timeout(60000)
-    page.set_default_navigation_timeout(90000)
-
-    elapsed_t = round(time.time() - t, 1)
-    log.info(f"  [DRIVER] Connected ({elapsed_t}s)")
-    return playwright, browser, page, session_id
+    except Exception:
+        if session_id:
+            await stop_session(session_id)
+        raise
 
 
 async def stop_session(session_id):
